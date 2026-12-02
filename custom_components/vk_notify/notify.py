@@ -1,5 +1,5 @@
 """
-VK Notify notify.py v1.6.1
+VK Notify notify.py v1.6.2
 Added: Custom timeout handling passed from service calls.
 """
 from __future__ import annotations

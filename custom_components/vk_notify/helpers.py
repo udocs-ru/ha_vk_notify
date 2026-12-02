@@ -1,7 +1,7 @@
 """
-VK Notify helpers.py v1.6.1
+VK Notify helpers.py v1.6.2
 Added: Dynamic timeout support for all upload operations.
-Fixed: Syntax error in imports.
+Fixed: Correct MIME type for photo uploads and clearer upload errors.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import aiohttp
 import re
 import json
 import logging
+import mimetypes
 import ipaddress
 from urllib.parse import urlparse
 from homeassistant.core import HomeAssistant
@@ -119,6 +120,19 @@ def _read_file_safe(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
+def _guess_image_content_type(filename: str, data: bytes) -> str:
+    """Определяет MIME-тип по содержимому файла, а не только по расширению."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "image/jpeg"
+
 async def async_upload_photo(hass: HomeAssistant, access_token: str, peer_id: int, url: str | None = None, filepath: str | None = None, verify_ssl: bool = True, timeout: int = 60) -> str:
     bypass_ssl = (not verify_ssl) or (url and is_local_url(url))
     session = async_get_clientsession(hass, verify_ssl=(not bypass_ssl))
@@ -132,31 +146,44 @@ async def async_upload_photo(hass: HomeAssistant, access_token: str, peer_id: in
         raise HomeAssistantError(f"VK API error (getUploadServer): {data['error']}")
     
     upload_url = data["response"]["upload_url"]
-    form = aiohttp.FormData()
 
     if url:
         ssl_ctx = False if bypass_ssl else None
         try:
             async with session.get(url, ssl=ssl_ctx, timeout=timeout_ctx) as img_resp:
                 img_resp.raise_for_status()
-                form.add_field("photo", await img_resp.read(), filename="image.jpg")
+                photo_bytes = await img_resp.read()
+                content_type = img_resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
         except Exception as e:
             _LOGGER.error("Ошибка скачивания фото по URL %s: %s", url, e)
             raise HomeAssistantError(f"Failed to download image: {e}")
+        if not content_type.startswith("image/"):
+            content_type = _guess_image_content_type(url, photo_bytes)
+        # Имя файла должно соответствовать реальному формату изображения.
+        filename = "image" + (mimetypes.guess_extension(content_type) or ".jpg")
     elif filepath:
         if not hass.config.is_allowed_path(filepath):
             raise HomeAssistantError(f"Path '{filepath}' not allowed.")
-        file_bytes = await hass.async_add_executor_job(_read_file_safe, filepath)
-        form.add_field("photo", file_bytes, filename=filepath.split("/")[-1])
+        photo_bytes = await hass.async_add_executor_job(_read_file_safe, filepath)
+        content_type = _guess_image_content_type(filepath, photo_bytes)
+        filename = filepath.split("/")[-1]
     else:
         raise HomeAssistantError("Neither URL nor filepath provided for photo upload.")
+
+    if not photo_bytes:
+        raise HomeAssistantError("Photo file is empty.")
+
+    form = aiohttp.FormData()
+    form.add_field("photo", photo_bytes, filename=filename, content_type=content_type)
 
     async with session.post(upload_url, data=form, timeout=timeout_ctx) as resp:
         try:
             upload_result = await resp.json()
         except Exception:
             err_text = await resp.text()
-            raise HomeAssistantError(f"Сервер загрузки ВКонтакте недоступен (HTTP {resp.status}). Попробуйте позже.")
+            raise HomeAssistantError(
+                f"Сервер загрузки ВКонтакте вернул HTTP {resp.status}: {err_text[:200]}"
+            )
 
     if "error" in upload_result or not upload_result.get("photo"):
         raise HomeAssistantError(f"Photo upload error: {upload_result}")
